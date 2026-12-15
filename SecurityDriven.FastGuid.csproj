@@ -8,18 +8,19 @@
 		<Copyright>Copyright © $([System.DateTime]::UtcNow.ToString(yyyy)) Stan Drapkin</Copyright>
 		<RepositoryUrl>https://github.com/sdrapkin/SecurityDriven.FastGuid</RepositoryUrl>
 		<RepositoryType>git</RepositoryType>
-		<Version>1.4.3</Version>
+		<Version>1.4.4</Version>
 		<SignAssembly>true</SignAssembly>
 		<AssemblyOriginatorKeyFile>Inferno.snk</AssemblyOriginatorKeyFile>
 		<GeneratePackageOnBuild>true</GeneratePackageOnBuild>
 		<PackageLicenseExpression>MIT</PackageLicenseExpression>
 		<PackageIconUrl>https://avatars.githubusercontent.com/u/9137858?s=128</PackageIconUrl>
 		<PackageReleaseNotes>
-			Performance improvements.
+			More performance improvements.
 			~10x faster than Guid.NewGuid().
 			Performance-tested on .NET 11, 10, 9, 8, 7, 6, and 5.
 			New SQL Server GUID helper methods: timestamp extraction and range search.
 			New PostgreSQL GUID helper methods: timestamp extraction and range search.
+			Added non-throwing SqlServer.TryGetTimestamp() and PostgreSql.TryGetTimestamp() helpers, with DateTime.MaxValue bounds checks and DateTimeKind.Local validation.
 			New FastGuid.Fill() method for fast random byte generation.
 			New FastGuid.StringGen APIs for fast, cryptographically strong random string generation (Base16, Base32, Base64, Base64Url).
 			New fast GUID-to-string and string-to-GUID conversion methods (compact Base64Url representation).

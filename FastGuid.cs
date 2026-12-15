@@ -16,20 +16,16 @@ namespace SecurityDriven
 		// Copyright (c) 2026 Stan Drapkin
 		// LICENSE: https://github.com/sdrapkin/SecurityDriven.FastGuid
 
-		static FastGuid() => _ = BitConverter.IsLittleEndian ? true :
-			throw new PlatformNotSupportedException($"{nameof(FastGuid)} requires a little-endian architecture.");
-
 		const int GUIDS_PER_THREAD = 1 << 8; // 256 (keep it power-of-2)
 		const int GUID_SIZE_IN_BYTES = 16;
+		const int BUFFER_SIZE_IN_BYTES = GUIDS_PER_THREAD * GUID_SIZE_IN_BYTES; // 4096
 
-		[StructLayout(LayoutKind.Explicit, Size = GUIDS_PER_THREAD * GUID_SIZE_IN_BYTES, Pack = 1)]
+		// Omit Pack = 1 so the runtime preserves natural 4-byte alignment matching System.Guid.
+		[StructLayout(LayoutKind.Explicit, Size = BUFFER_SIZE_IN_BYTES)]
 		struct Guids
 		{
-			[FieldOffset(0)] Guid guid0;
-			[FieldOffset(0)] byte byte0;
-
-			public Span<Guid> AsSpanGuid() => MemoryMarshal.CreateSpan(ref guid0, GUIDS_PER_THREAD);
-			public Span<byte> AsSpanByte() => MemoryMarshal.CreateSpan(ref byte0, GUIDS_PER_THREAD * GUID_SIZE_IN_BYTES);
+			[FieldOffset(0)] public Guid _guid0;
+			[FieldOffset(0)] public byte _byte0;
 		}//Guids
 
 		struct Container
@@ -42,20 +38,22 @@ namespace SecurityDriven
 		[ThreadStatic] static Container ts_container; // ts stands for "ThreadStatic"
 
 		/*
-			Global epoch. Written only by Reset() via Interlocked.Increment (full memory barrier).
+			Global epoch. Written only by Reset() via Interlocked.Add (full memory barrier).
+			Initialized to 1 so zero-initialized thread-local containers (_epoch == 0) never match
+			prior to their first successful FillContainer() call.
 			Read by every thread on every NewGuid() and Fill() call, but:
 			 -	In steady state (no Reset in flight) the cache line is in Shared state
-				on every core simultaneously → L1 hit, zero coherency traffic, zero contention.
+				on every core simultaneously -> L1 hit, zero coherency traffic, zero contention.
 			 -	After Reset(), one invalidation wave, then back to Shared (negligible cost).
 			Declared volatile so the JIT cannot hoist/cache the read in a register across calls.
 		*/
-		static volatile int s_epoch; // = 0; matches all threads' _epoch = 0 on first use
+		static volatile int s_epoch = 1;
 
 		// -----------------------------------------------------------------
 		// Public Reset() — call this in your RegisterAfterRestore hook (AWS SnapStart).
 		//
 		// Effect: the next NewGuid() or Fill() call on ANY thread — including
-		// threads already in the pool with stale snapshot buffers - will
+		// threads already in the pool with stale snapshot buffers — will
 		// detect the epoch mismatch, discard its buffer, and refill from
 		// RandomNumberGenerator before returning a single byte of output.
 		// -----------------------------------------------------------------
@@ -67,18 +65,17 @@ namespace SecurityDriven
 		/// </summary>
 		public static void Reset()
 		{
-			// Interlocked.Increment provides a full memory barrier (StoreLoad fence),
+			// Interlocked.Add provides a full memory barrier (StoreLoad fence),
 			// ensuring the incremented value is visible to all cores before any
 			// subsequent NewGuid() / Fill() calls can execute on restored threads.
-			Interlocked.Increment(ref s_epoch);
+			// Always odd (1, 3, 5, ..., int.MaxValue, int.MinValue + 1, ..., -1, 1).
+			Interlocked.Add(ref s_epoch, 2);
 
-			// Eagerly reset the *current* thread's container for extra safety.
-			// This handles the case where the AfterRestore hook and the first
-			// invocation run on the same thread (the epoch check in NewGuid covers this
-			// too, but the eager clear avoids even a single stale GUID reaching the
-			// epoch-mismatch branch).
-			ts_container._idx = 0;
-			// _epoch intentionally left stale: FillContainer will sync it.
+			// Eagerly wipe and reset the *current* thread's container for defense-in-depth.
+			ref Container container = ref ts_container;
+			CryptographicOperations.ZeroMemory(MemoryMarshal.CreateSpan(ref container._guids._byte0, BUFFER_SIZE_IN_BYTES));
+			container._idx = 0;
+			container._epoch = 0;
 		}//Reset()
 
 		/// <summary>Initializes a new instance of the <see cref="Guid"/> structure.</summary>
@@ -88,112 +85,176 @@ namespace SecurityDriven
 		public static Guid NewGuid()
 		{
 			ref Container container = ref ts_container;
-			byte idx = container._idx++; // natural byte overflow (255 -> 0).
+			byte idx = container._idx;
 
-			// Two conditions that both require FillContainer:
-			//   (a) idx == 0: normal buffer exhaustion (happens every GUIDS_PER_THREAD calls)
+			// Two conditions that both require NewGuidSlow (refill):
+			//   (a) idx == 0: initial call on this thread, or normal buffer exhaustion (every 256 calls)
 			//   (b) epoch mismatch: SnapStart restore detected (happens ~never in steady state)
 			//
-			// We use "||" so the epoch read is skipped entirely for condition (a).
-			// For the steady-state "idx != 0" calls, the s_epoch read is a cheap L1 hit (~1 clock cycle),
-			//	  and the branch should be perfectly predicted as not-taken.
-			// In the rare case of (b), the epoch mismatch will be detected immediately,
-			//    and the buffer will be refilled prior to returning a fresh Guid.
+			// Keeping the 1-in-256 refill out of line lets NewGuid() remain a tiny leaf method on the hot path
+			// and ensures _idx is never advanced before FillContainer() succeeds.
 			if (idx == 0 || container._epoch != s_epoch)
-			{
-				// If epoch-mismatch (idx != 0), we reset "idx" to 0 and "container._idx" (next slot) to 1
-				if (idx != 0)
-				{
-					idx = 0;
-					container._idx = 1;
-				}
-				FillContainer(ref container);
-			}//if
-			Span<Guid> span = container._guids.AsSpanGuid();
-			Guid guid = span[idx];
-			span[idx] = default; // wipe the consumed Guid from the thread-local buffer
+				return NewGuidSlow(ref container);
+
+			container._idx = (byte)(idx + 1); // natural byte overflow (255 -> 0)
+			ref Guid slot = ref Unsafe.Add(ref container._guids._guid0, (nint)idx);
+			Guid guid = slot;
+			slot = default; // wipe the consumed Guid from the thread-local buffer
 			return guid;
 		}//NewGuid()
 
-		// 512 bytes = 32 GUIDs. Limits one bulk call from consuming more than 1/8th of 
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		static Guid NewGuidSlow(ref Container container)
+		{
+			container._idx = 0; // preserve idx == 0 invariant if FillContainer throws
+			FillContainer(ref container);
+
+			ref Guid slot0 = ref container._guids._guid0;
+			Guid guid = slot0;
+			slot0 = default; // wipe the consumed Guid from the thread-local buffer
+			container._idx = 1;
+			return guid;
+		}//NewGuidSlow()
+
+		// 512 bytes = 32 GUIDs. Limits one bulk call from consuming more than 1/8th of
 		// the thread-local buffer, preventing cache thrashing for larger sequences.
 		const int MAX_BYTES_TO_FILL_VIA_GUIDS = 512;
+		const int MAX_GUIDS_TO_FILL_VIA_BUFFER = MAX_BYTES_TO_FILL_VIA_GUIDS / GUID_SIZE_IN_BYTES; // 32
 
 		/// <summary>
 		/// Fills a span with cryptographically strong random bytes.
 		/// </summary>
 		/// <param name="data">The span to fill with cryptographically strong random bytes.</param>
-		/// <remarks>If <paramref name="data"/> is larger than 512 bytes, RandomNumberGenerator.Fill(data) is used instead.</remarks>
-		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		/// <remarks>If <paramref name="data"/> is larger than 512 bytes, <see cref="RandomNumberGenerator.Fill(Span{byte})"/> is used instead.</remarks>
 		public static void Fill(Span<byte> data)
 		{
 			int dataLength = data.Length;
 			if (dataLength == 0) return;
 			if (dataLength > MAX_BYTES_TO_FILL_VIA_GUIDS)
 			{
-				RandomNumberGenerator.Fill(data); return;
+				RandomNumberGenerator.Fill(data);
+				return;
 			}//if
 
 			ref Container container = ref ts_container;
+			int idx = container._idx;
+			int totalGuids = (dataLength + (GUID_SIZE_IN_BYTES - 1)) >>> 4; // 1..32 Guid slots needed
 
-			// Epoch check at the entry point of Fill: if a SnapStart restore happened,
-			// force _idx to 0 so the first FillContainer call inside the loops below
-			// will pull fresh bytes. We don't call FillContainer here directly to
-			// avoid changing the loop structure (and to preserve the slot-zeroing logic).
-			if (container._epoch != s_epoch)
-				container._idx = 0;
-			// _epoch is updated inside FillContainer when _idx == 0 triggers it.
-
-
-			int lengthInGuids = dataLength >>> 4; // faster assembly than "dataLength / GUID_SIZE_IN_BYTES"
-
-			byte idx = container._idx;
-			Span<Guid> guidsAsSpan = container._guids.AsSpanGuid();
-
-			if (lengthInGuids > 0)
+			// Fast path: buffer is initialized, epoch matches, and request fits without wrapping around 256 slots.
+			if (idx != 0 && container._epoch == s_epoch && idx + totalGuids <= GUIDS_PER_THREAD)
 			{
-				Span<Guid> dataAsGuids = MemoryMarshal.CreateSpan<Guid>(ref Unsafe.As<byte, Guid>(ref MemoryMarshal.GetReference(data)), lengthInGuids);
-				for (int i = 0; i < lengthInGuids; ++i)
-				{
-					if (idx == 0) FillContainer(ref container);
+				MemoryMarshal.CreateReadOnlySpan(
+					ref Unsafe.Add(ref container._guids._byte0, (nint)(uint)(idx << 4)),
+					dataLength).CopyTo(data);
 
-					dataAsGuids[i] = guidsAsSpan[idx];
-					guidsAsSpan[idx++] = default;
-				}//for
+				MemoryMarshal.CreateSpan(
+					ref Unsafe.Add(ref container._guids._guid0, (nint)(uint)idx),
+					totalGuids).Clear(); // wipe all partially or fully consumed Guid slots
+
+				container._idx = (byte)(idx + totalGuids); // naturally wraps 256 -> 0
+				return;
 			}//if
 
-			lengthInGuids *= GUID_SIZE_IN_BYTES; // same assembly as "lengthInGuids << 4"
-			int remainingBytes = dataLength - lengthInGuids;
-			if (remainingBytes > 0)
-			{
-				if (idx == 0) FillContainer(ref container);
-
-				Span<byte> guidAsByteSpan = MemoryMarshal.CreateSpan(ref Unsafe.As<Guid, byte>(ref guidsAsSpan[idx]), remainingBytes);
-				guidAsByteSpan.TryCopyTo(data.Slice(lengthInGuids));
-				guidsAsSpan[idx++] = default;
-			}//if
-			container._idx = idx;
+			FillSlow(ref container, data, totalGuids);
 		}//Fill(Span<byte>)
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		static void FillSlow(ref Container container, Span<byte> data, int totalGuids)
+		{
+			int idx = container._idx;
+
+			// Case 1: uninitialized/exhausted buffer or epoch mismatch -> refill and satisfy directly from slot 0.
+			if (idx == 0 || container._epoch != s_epoch)
+			{
+				container._idx = 0;
+				FillContainer(ref container);
+
+				MemoryMarshal.CreateReadOnlySpan(
+					ref container._guids._byte0,
+					data.Length).CopyTo(data);
+
+				MemoryMarshal.CreateSpan(
+					ref container._guids._guid0,
+					totalGuids).Clear();
+
+				container._idx = (byte)totalGuids;
+				return;
+			}//if
+
+			// Case 2: valid buffer wraps around the 256-Guid boundary (1 <= availGuids < totalGuids <= 32).
+			int availGuids = GUIDS_PER_THREAD - idx;
+			int availBytes = availGuids << 4; // strictly < data.Length
+
+			MemoryMarshal.CreateReadOnlySpan(
+				ref Unsafe.Add(ref container._guids._byte0, (nint)(uint)(idx << 4)),
+				availBytes).CopyTo(data);
+
+			// Wipe consumed tail slots and reset _idx to 0 prior to FillContainer for exception safety.
+			MemoryMarshal.CreateSpan(
+				ref Unsafe.Add(ref container._guids._guid0, (nint)(uint)idx),
+				availGuids).Clear();
+			container._idx = 0;
+
+			FillContainer(ref container);
+
+			int remBytes = data.Length - availBytes;
+			int remGuids = totalGuids - availGuids;
+
+			MemoryMarshal.CreateReadOnlySpan(
+				ref container._guids._byte0,
+				remBytes).CopyTo(data.Slice(availBytes));
+
+			MemoryMarshal.CreateSpan(
+				ref container._guids._guid0,
+				remGuids).Clear();
+
+			container._idx = (byte)remGuids;
+		}//FillSlow()
 
 		/// <summary>Fills a span with cryptographically strong random Guids.</summary>
 		/// <param name="data">The span to fill with cryptographically strong random Guids.</param>
-		/// <remarks>If <paramref name="data"/> is larger than 32 Guids, RandomNumberGenerator.Fill is used instead.</remarks>
+		/// <remarks>If <paramref name="data"/> is larger than 32 Guids, <see cref="RandomNumberGenerator.Fill(Span{byte})"/> is used instead.</remarks>
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public static void Fill(Span<Guid> data)
 		{
-			if (data.Length == 0) return;
-			Span<byte> dataAsBytes = MemoryMarshal.CreateSpan<byte>(ref Unsafe.As<Guid, byte>(ref MemoryMarshal.GetReference(data)), data.Length * GUID_SIZE_IN_BYTES);
-			Fill(dataAsBytes);
+			int length = data.Length;
+			if (length == 0) return;
+			if (length <= MAX_GUIDS_TO_FILL_VIA_BUFFER)
+			{
+				Fill(MemoryMarshal.CreateSpan(
+					ref Unsafe.As<Guid, byte>(ref MemoryMarshal.GetReference(data)),
+					length * GUID_SIZE_IN_BYTES));
+				return;
+			}//if
+
+			FillLarge(data);
 		}//Fill(Span<Guid>)
 
-		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		static void FillLarge(Span<Guid> data)
+		{
+			// Chunk at 64M Guids (1 GiB) to prevent int32 byte-length overflow on spans >= 2 GiB (134,217,728 Guids).
+			const int CHUNK_SIZE_IN_GUIDS = 1 << 26;
+			while (data.Length > CHUNK_SIZE_IN_GUIDS)
+			{
+				RandomNumberGenerator.Fill(MemoryMarshal.CreateSpan(
+					ref Unsafe.As<Guid, byte>(ref MemoryMarshal.GetReference(data)),
+					CHUNK_SIZE_IN_GUIDS * GUID_SIZE_IN_BYTES));
+				data = data.Slice(CHUNK_SIZE_IN_GUIDS);
+			}//while
+
+			RandomNumberGenerator.Fill(MemoryMarshal.CreateSpan(
+				ref Unsafe.As<Guid, byte>(ref MemoryMarshal.GetReference(data)),
+				data.Length * GUID_SIZE_IN_BYTES));
+		}//FillLarge()
+
 		static void FillContainer(ref Container container)
 		{
 			// Capture the epoch before filling. If Reset() occurs while the fill is in
 			// progress, this stored epoch will no longer match s_epoch and the next
 			// NewGuid() or Fill() call will immediately refill the buffer.
 			int epochSnapshot = s_epoch;
-			RandomNumberGenerator.Fill(container._guids.AsSpanByte());
+			RandomNumberGenerator.Fill(MemoryMarshal.CreateSpan(ref container._guids._byte0, BUFFER_SIZE_IN_BYTES));
 			container._epoch = epochSnapshot; // associate the refilled buffer with the epoch observed before the fill
 		}//FillContainer()
 	}//class FastGuid
