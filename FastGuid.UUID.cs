@@ -79,7 +79,7 @@ namespace SecurityDriven
 				if (ticks < UnixEpochTicks)
 					ThrowNegativeTicks(paramName, ticks);
 
-				// 2^48 ms is ~8,925.5 years (overflows in July 10895), well beyond DateTime.MaxValue (year 9999).
+				// 2^48 ms is ~8,920 years (overflows on August 2, 10889), well beyond DateTime.MaxValue (year 9999).
 				// Unsigned division by constant 10,000 compiles to a single mul + shr without sign-fixup instructions.
 				ulong unix_ts_ms = (ulong)(ticks - UnixEpochTicks) / TimeSpan.TicksPerMillisecond;
 
